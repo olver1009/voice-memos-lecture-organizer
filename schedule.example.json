@@ -1,0 +1,30 @@
+{
+  "start_date": "2030-03-04",
+  "end_date": "2030-06-21",
+  "timezone": "Asia/Seoul",
+  "min_duration_seconds": 600,
+  "early_start_minutes": 15,
+  "excluded_dates": [
+    "2030-05-06"
+  ],
+  "courses": {
+    "예시 과목": "예시 과목 폴더",
+    "실습 과목": "실습 폴더"
+  },
+  "schedule": {
+    "mon": [
+      {
+        "start": "10:00",
+        "end": "11:30",
+        "course": "예시 과목"
+      }
+    ],
+    "wed": [
+      {
+        "start": "14:00",
+        "end": "16:00",
+        "course": "실습 과목"
+      }
+    ]
+  }
+}

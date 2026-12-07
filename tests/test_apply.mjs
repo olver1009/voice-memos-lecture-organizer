@@ -2,10 +2,10 @@ import test from 'node:test';
 import assert from 'node:assert/strict';
 import {applyActions} from '../scripts/apply.mjs';
 
-const source = '미주지역지리', destination = '응용 지형학';
+const source = '표본관측', destination = '예시 강의 폴더';
 const action = (id = 1, overrides = {}) => ({z_pk: id, current_title: `새로운 녹음 ${id}`,
-  desired_title: `10월 6일 응용 지형학 ${id}-2`, duration_seconds: 4000,
-  rename_to: `10월 6일 응용 지형학 ${id}-2`, move_to: destination, course: destination, ...overrides});
+  desired_title: `10월 6일 예시 강의 ${id}-2`, duration_seconds: 4000,
+  rename_to: `10월 6일 예시 강의 ${id}-2`, move_to: destination, course: '예시 강의', destination_folder: destination, ...overrides});
 
 class FakeApp {
   constructor(actions, overrides = {}) {
@@ -150,7 +150,7 @@ test('a permanent missing window after a saved move stops with attempted work an
     return observe(options);
   };
   const result = await applyActions(app, {status:'ok', actions});
-  assert.equal(result.status, 'failed'); assert.equal(observations, 5);
+  assert.equal(result.status, 'failed'); assert.equal(observations, 8);
   assert.equal(result.stage, 'after folder move');
   assert.deepEqual(result.attempted, [{z_pk:1, rename_attempted:true, move_attempted:true}]);
   assert.equal(app.rows[0].title, actions[0].desired_title);
@@ -165,8 +165,51 @@ test('a delayed destination view is observed without repeating the folder click'
   app.click = async index => {const switching = !app.sheet && index === app.base+21; await click(index); if (switching) lag = 1;};
   app.getAXState = async options => {
     const state = await observe(options);
-    return lag-- > 0 ? state.replace(/버튼 \(selected\) Description: 응용 지형학/g, '버튼 Description: 응용 지형학') : state;
+    return lag-- > 0 ? state.replace(/버튼 \(selected\) Description: 예시 강의 폴더/g, '버튼 Description: 예시 강의 폴더') : state;
   };
   assert.equal((await applyActions(app, {status:'ok', actions})).status, 'ok');
   assert.equal(app.mutations.length, 2);
+});
+
+test('moving into an empty folder labeled 녹음 항목 없음 succeeds', async () => {
+  const actions = [action(1)]; const app = new FakeApp(actions);
+  const observe = app.getAXState.bind(app);
+  app.getAXState = async options => (await observe(options))
+    .replace(new RegExp(`Description: ${destination}, \\d+개의 녹음 항목,`, 'g'), `Description: ${destination}, 녹음 항목 없음,`);
+  const result = await applyActions(app, {status:'ok', actions});
+  assert.equal(result.status, 'ok');
+  assert.equal(app.rows[0].folder, destination);
+});
+
+test('search clear and folder picker wait for the first stale tree without retrying mutations', async () => {
+  const actions = [action()], app = new FakeApp(actions);
+  const setValue = app.setValue.bind(app), observe = app.getAXState.bind(app);
+  let staleSearch = '', sheetObservations = 0;
+  app.setValue = async (index, value) => {
+    if (index === app.base + 22 && !value) staleSearch = app.search;
+    await setValue(index, value);
+  };
+  app.getAXState = async options => {
+    const state = await observe(options);
+    if (app.sheet) {
+      sheetObservations++;
+      if (sheetObservations === 1) {
+        // A matching sidebar button is visible, but the picker has no rows yet.
+        return state.split('\n').slice(0, 2).join('\n') +
+          `\n${app.base + 50} 버튼 Description: ${destination}, 녹음 항목 없음, Secondary Actions: Cancel`;
+      }
+      if (sheetObservations === 2) return state.replace('버튼 Description:', '버튼 (disabled) Description:');
+    }
+    if (staleSearch) {
+      const previous = staleSearch;
+      staleSearch = '';
+      return state.replace('전사문, Secondary Actions: Cancel', `전사문, Value: ${previous}, Secondary Actions: Cancel`);
+    }
+    return state;
+  };
+  const result = await applyActions(app, {status:'ok', actions});
+  assert.equal(result.status, 'ok');
+  assert.equal(sheetObservations, 3);
+  assert.deepEqual(app.mutations.map(m => m[0]), ['rename','move']);
+  assert.equal(app.search, '');
 });

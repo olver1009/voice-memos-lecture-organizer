@@ -3,7 +3,7 @@ import assert from 'node:assert/strict';
 import {collectInventory, recordingRows} from '../scripts/collect.mjs';
 
 const row = (title, duration = '1시간, 2분, 3초') => ({title, duration});
-const folders = ['미주지역지리', '지도학및실습', '도시지리학특강', '응용 지형학', '기후변화와 미래환경'];
+const folders = ['표본관측', '통계실습', '자료해석', '예시 강의', '현장연구'];
 class FakeApp {
   constructor(pages, overrides = {}) {
     Object.assign(this, {pages, page: 0, total: new Set(pages.flat().map(r => JSON.stringify(r))).size,
@@ -57,7 +57,7 @@ class FakeApp {
 }
 
 test('rewinds a scrolled list and collects overlapping pages exactly once', async () => {
-  const a = row('10월 6일 응용 지형학'), b = row('10월 5일 미주지역지리'), c = row('9월 22일 응용 지형학');
+  const a = row('10월 6일 예시 강의'), b = row('10월 5일 표본관측'), c = row('9월 22일 예시 강의');
   const app = new FakeApp([[a,b],[b,c]], {page: 1});
   const result = await collectInventory(app);
   assert.equal(result.total_count, 3); assert.deepEqual(result.rows, [a,b,c]); assert.deepEqual(result.folders, folders);
@@ -68,6 +68,38 @@ test('opens sidebar, selects All Recordings and clears search with fresh indices
   const result = await collectInventory(app);
   assert.equal(result.total_count, 1); assert.equal(app.search, ''); assert.equal(app.selected, true);
   assert.equal(app.actions.filter(a => a[0] === 'click').length, 2);
+});
+
+test('sidebar, selection, search and scroll can each return a stale first tree', async () => {
+  const a = row('첫 녹음'), b = row('둘째 녹음');
+  const app = new FakeApp([[a], [b]], {visibleSidebar: false, selected: false, search: '검색어'});
+  const observe = app.getAXState.bind(app);
+  const click = app.click.bind(app), setValue = app.setValue.bind(app);
+  const scroll = app.performSecondaryAction.bind(app);
+  let stale;
+  app.click = async index => {
+    stale = index === app.base + 32
+      ? state => state.split('\n').filter(line => !line.includes('개의 녹음 항목')).join('\n')
+      : state => state.replace('(selected) Description: 모든 녹음 항목', 'Description: 모든 녹음 항목');
+    await click(index);
+  };
+  app.setValue = async (...args) => {
+    await setValue(...args);
+    stale = state => state.replace('전사문, Secondary Actions: Cancel', '전사문, Value: 검색어, Secondary Actions: Cancel');
+  };
+  app.performSecondaryAction = async (index, action) => {
+    await scroll(index, action);
+    if (action === 'Scroll Down') stale = state => state.replace('둘째 녹음', '첫 녹음');
+  };
+  app.getAXState = async options => {
+    const state = await observe(options), transform = stale;
+    stale = undefined;
+    return transform ? transform(state) : state;
+  };
+  assert.deepEqual((await collectInventory(app)).rows, [a, b]);
+  assert.equal(app.actions.filter(a => a[0] === 'click').length, 2);
+  assert.equal(app.actions.filter(a => a[0] === 'search').length, 1);
+  assert.equal(app.actions.filter(a => a[0] === 'Scroll Down').length, 1);
 });
 
 test('empty inventory is valid', async () => {
@@ -126,21 +158,41 @@ test('the ordinary selected-recording Done button does not mean active recording
 });
 
 test('commas and decomposed Korean titles are preserved, date-like folder buttons are excluded', async () => {
-  const title = '9월 22일 응용, 지형학'.normalize('NFD');
+  const title = '9월 22일 예시, 강의'.normalize('NFD');
   const app = new FakeApp([[row(title)]], {folders: ['폴더, 2026. 10. 6.']});
   assert.equal((await collectInventory(app)).rows[0].title, title);
 });
 
 test('unknown date description fails instead of silently dropping a recording', async () => {
-  const app = new FakeApp([[row('새로운 녹음')]]);
+  const privateTitle = '개인 녹음 제목';
+  const app = new FakeApp([[row(privateTitle)]]);
   const ax = (await app.getAXState({disableDiffing:true,emit:false})).replace('화요일, 전사문', 'unknown date, 전사문');
-  assert.throws(() => recordingRows(ax), /Unsupported/);
+  assert.throws(() => recordingRows(ax), error => /Unsupported/.test(error.message) && !error.message.includes(privateTitle));
 });
 
 test('same-day timestamps and yesterday identify daily and delayed recordings', async () => {
   const app = new FakeApp([[row('새로운 녹음 2')]]);
   const ax = await app.getAXState({disableDiffing:true,emit:false});
-  for (const time of ['오전 9:02', '오후 3:02', '오후 4:32', '어제']) {
+  for (const time of ['오전 9:02', '오후 3:02', '오후 4:32', '어제', '오늘', '14:30', '방금 전', '5분 전', '5 분 전',
+    '11월 16일', '2037년 11월 16일', '11월 16일, 14:30', '2037년 11월 16일 오후 2:30', '오늘, 14:30']) {
     assert.equal(recordingRows(ax.replace('화요일, 전사문', `${time}, 전사문`))[0].title, '새로운 녹음 2');
   }
+  assert.equal(recordingRows(ax.replace('새로운 녹음 2, 화요일', '회의, 오늘, 화요일'))[0].title, '회의, 오늘');
+});
+
+test('empty folders and empty All Recordings with 녹음 항목 없음 are collected', async () => {
+  const app = new FakeApp([[row('새로운 녹음 8')]]);
+  const original = app.getAXState.bind(app);
+  app.getAXState = async options => (await original(options))
+    .replace('Description: 예시 강의, 1개의 녹음 항목,', 'Description: 예시 강의, 녹음 항목 없음,');
+  const result = await collectInventory(app);
+  assert.ok(result.folders.includes('예시 강의'));
+
+  const emptyApp = new FakeApp([[]]);
+  const emptyOriginal = emptyApp.getAXState.bind(emptyApp);
+  emptyApp.getAXState = async options => (await emptyOriginal(options))
+    .replace('Description: 모든 녹음 항목, 0개의 녹음 항목,', 'Description: 모든 녹음 항목, 녹음 항목 없음,');
+  const emptyResult = await collectInventory(emptyApp);
+  assert.equal(emptyResult.total_count, 0);
+  assert.deepEqual(emptyResult.rows, []);
 });

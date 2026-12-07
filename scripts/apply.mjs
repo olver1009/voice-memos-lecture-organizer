@@ -1,6 +1,6 @@
 // Runs the planner's exact title/folder actions through cua, never the database.
 // Carry the skill's snapshot token into the dependency URL as well.
-const {elements, requireOne, observeMain, allRecordings, recordingElements} =
+const {elements, requireOne, observeMain, observeState, allRecordings, recordingElements, searchField, searchIsEmpty} =
   await import(new URL('./collect.mjs', import.meta.url).href + new URL(import.meta.url).search);
 
 const normalized = value => value.normalize('NFC').trim().replace(/\s+/g, ' ');
@@ -10,9 +10,6 @@ function seconds(value) {
   const parts = ['시간', '분', '초'].map(unit => Number(value.match(new RegExp(`(\\d+)${unit}`))?.[1] ?? 0));
   if (!/[\d]+(?:시간|분|초)/.test(value)) throw new Error('Unsupported recording duration');
   return parts[0]*3600 + parts[1]*60 + parts[2];
-}
-function searchField(ax) {
-  return requireOne(elements(ax).filter(e => /^텍스트 필드 검색(?: |$)/.test(e.text)), 'Search field');
 }
 function titleField(ax) {
   return requireOne(elements(ax).filter(e => /^텍스트 필드 \(settable\) Value: /.test(e.text)), 'Selected recording title field');
@@ -35,10 +32,17 @@ function assertTitle(ax, title) {
   }
   return field;
 }
-function folderButton(ax, name) {
-  return requireOne(elements(ax).filter(e => {
-    const m = e.text.match(/^버튼(?: \(selected\))? Description: (.*), \d+개의 녹음 항목,/);
-    return m && normalized(m[1]) === normalized(name) && !e.text.includes('흐리게 표시됨');
+function folderButton(ax, name, inSheet = false) {
+  let entries = elements(ax);
+  if (inSheet) {
+    const list = requireOne(entries.filter(e => /ID: FoldersList(?:,|$)/.test(e.text)), 'Folder picker list');
+    entries = entries.slice(entries.indexOf(list) + 1);
+    const end = entries.findIndex(e => e.depth <= list.depth);
+    if (end !== -1) entries = entries.slice(0, end);
+  }
+  return requireOne(entries.filter(e => {
+    const m = e.text.match(/^(?:버튼|button)(?: \(selected\))? Description: (.*), (?:\d+개의 녹음 항목|녹음 항목 없음),/);
+    return m && normalized(m[1]) === normalized(name) && !/흐리게 표시됨|\(disabled\)|\(dimmed\)/i.test(e.text);
   }), 'Exact destination folder');
 }
 
@@ -48,23 +52,25 @@ export async function applyActions(app, plan) {
   const attempted = [];
   try {
     if (plan.status !== 'ok' || !Array.isArray(plan.actions)) throw new Error('Invalid planner result');
-    const observe = async (label = stage, predicate) => {
+    const observe = async (label = stage, predicate, options) => {
       stage = label;
-      return observeMain(app, label, predicate);
+      return observeMain(app, label, predicate, options);
     };
     const revealSelected = async (ax, action) => {
       if (selectedRows(ax, action).length) return ax;
       // Clearing search can put an older selected recording offscreen.
       // Scroll the real list to it; never substitute an unseen DB row.
       const initial = allRecordings(ax).text;
-      const limit = Number(initial.match(/(\d+)개의 녹음 항목/)[1]) + 2;
+      const limit = Number(initial.match(/(\d+)개의 녹음 항목/)?.[1] ?? 0) + 2;
       const page = state => JSON.stringify(recordingElements(state).map(r => [r.title, r.duration]));
       const scroll = async direction => {
+        const before = page(ax);
         const list = requireOne(elements(ax).filter(e => e.text.includes('ID: RecordingsList,')), 'RecordingsList');
         const name = `Scroll ${direction}`;
         if (list.text.split('Secondary Actions: ')[1]?.split(', ').includes(name)) await app.performSecondaryAction(list.index, name);
         else await app.scroll(list.index, direction.toLowerCase(), 1);
-        const next = await observe();
+        const next = await observe(stage, state => page(state) !== before || selectedRows(state, action).length > 0,
+          {acceptUnchanged: true});
         if (allRecordings(next).text !== initial) throw new Error('All Recordings changed while locating selection');
         assertTitle(next, action.current_title);
         return next;
@@ -84,9 +90,10 @@ export async function applyActions(app, plan) {
     for (const action of plan.actions) {
       current = action.z_pk;
       if (!action.current_title || !action.desired_title || !Number.isInteger(action.duration_seconds) ||
+          typeof action.destination_folder !== 'string' || !action.destination_folder.trim() ||
           (!action.rename_to && !action.move_to) ||
           (action.rename_to && action.rename_to !== action.desired_title) ||
-          (action.move_to && action.move_to !== action.course)) throw new Error('Invalid recording action');
+          (action.move_to && action.move_to !== action.destination_folder)) throw new Error('Invalid recording action');
       stage = 'select recording';
       const progress = {z_pk: current, rename_attempted: false, move_attempted: false};
       attempted.push(progress);
@@ -96,7 +103,8 @@ export async function applyActions(app, plan) {
       ax = await observe('search recording', state => Boolean(exactRow(state, action.current_title, action.duration_seconds)));
       let row = exactRow(ax, action.current_title, action.duration_seconds);
       await app.click(row.index);
-      ax = await observe('confirm recording selection', state => exactRow(state, action.current_title, action.duration_seconds).selected);
+      ax = await observe('confirm recording selection', state =>
+        exactRow(state, action.current_title, action.duration_seconds).selected && Boolean(assertTitle(state, action.current_title)));
       row = exactRow(ax, action.current_title, action.duration_seconds);
       if (!row.selected) {
         throw new Error('Selected recording does not match the plan');
@@ -104,7 +112,9 @@ export async function applyActions(app, plan) {
       assertTitle(ax, action.current_title);
       // Keep the selection out of a search that would hide it on rename.
       await app.setValue(searchField(ax).index, '');
-      ax = await observe();
+      ax = await observe('clear recording search', state =>
+        searchIsEmpty(state) && allRecordings(state).text.includes('(selected)') &&
+        Boolean(assertTitle(state, action.current_title)));
       ax = await revealSelected(ax, action);
       row = selectedRow(ax, action);
       if (action.rename_to) {
@@ -116,7 +126,8 @@ export async function applyActions(app, plan) {
         progress.rename_attempted = true;
         await app.setValue(assertTitle(ax, action.current_title).index, action.rename_to);
         await app.pressKey('Return');
-        ax = await observe('verify saved title', state => Boolean(assertTitle(state, action.desired_title)));
+        ax = await observe('verify saved title', state =>
+          Boolean(assertTitle(state, action.desired_title)) && selectedRows(state, action).length === 1);
         assertTitle(ax, action.desired_title);
         // Voice Memos may retain the old AX row label until the list is
         // rebuilt. The selected title field must already show the saved value.
@@ -126,32 +137,29 @@ export async function applyActions(app, plan) {
         if (!row.actions.includes('이동')) throw new Error('Move action unavailable');
         await app.performSecondaryAction(row.index, '이동');
         stage = 'open folder selection';
-        let sheet;
-        for (let attempt = 0; attempt < 5; attempt++) {
-          sheet = await app.getAXState({disableDiffing: true, emit: false});
-          if (sheet.includes('시트') && sheet.includes('ID: FoldersList') && sheet.includes('폴더 선택')) break;
-        }
-        if (!sheet.includes('시트') || !sheet.includes('ID: FoldersList') || !sheet.includes('폴더 선택')) {
-          throw new Error('Folder-selection sheet did not appear');
-        }
+        const sheet = await observeState(app, stage,
+          state => state.includes('시트') && state.includes('ID: FoldersList') && state.includes('폴더 선택'),
+          state => Boolean(folderButton(state, action.move_to, true)));
         stage = 'save folder move';
         progress.move_attempted = true;
-        await app.click(folderButton(sheet, action.move_to).index);
-        ax = await observe('after folder move', state => !state.includes('시트'));
+        await app.click(folderButton(sheet, action.move_to, true).index);
+        ax = await observe('after folder move', state =>
+          !state.includes('ID: FoldersList') && Boolean(folderButton(state, action.destination_folder)));
       }
       if (action.rename_to || action.move_to) {
-        await app.click(folderButton(ax, action.course).index);
-        ax = await observe('verify destination folder', state => folderButton(state, action.course).text.includes('(selected)'));
-        const folder = folderButton(ax, action.course);
+        await app.click(folderButton(ax, action.destination_folder).index);
+        ax = await observe('verify destination folder', state => folderButton(state, action.destination_folder).text.includes('(selected)'));
+        const folder = folderButton(ax, action.destination_folder);
         if (!folder.text.includes('(selected)')) throw new Error('Destination folder was not selected');
         await app.setValue(searchField(ax).index, action.desired_title);
         ax = await observe('verify saved recording in folder', state => Boolean(exactRow(state, action.desired_title, action.duration_seconds)));
         exactRow(ax, action.desired_title, action.duration_seconds);
         await app.click(allRecordings(ax).index);
-        ax = await observe();
+        ax = await observe('return to all recordings', state => allRecordings(state).text.includes('(selected)'));
       }
       await app.setValue(searchField(ax).index, '');
-      ax = await observe();
+      ax = await observe('clear final search', state =>
+        searchIsEmpty(state) && allRecordings(state).text.includes('(selected)'));
       if (!allRecordings(ax).text.includes('(selected)')) throw new Error('All Recordings selection was lost');
       completed.push({z_pk: action.z_pk, renamed: Boolean(action.rename_to), moved: Boolean(action.move_to)});
     }
@@ -159,6 +167,6 @@ export async function applyActions(app, plan) {
   } catch (error) {
     // Never continue to the next recording or retry a possibly saved change.
     return {status: 'failed', ui_completed: completed, attempted, failed_z_pk: current,
-      stage: error.stage ?? stage, error: error.message, ...(error.axExcerpt ? {ax_excerpt: error.axExcerpt} : {})};
+      stage: error.stage ?? stage, error: error.message};
   }
 }

@@ -13,26 +13,31 @@ import sys
 import tempfile
 import unicodedata
 from collections import Counter, defaultdict
+from dataclasses import dataclass
 from datetime import date, datetime, time, timedelta, timezone
 from pathlib import Path
 from urllib.parse import quote
-from zoneinfo import ZoneInfo
+from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
 
 
 APPLE_UNIX_OFFSET = 978_307_200
-SEOUL = ZoneInfo("Asia/Seoul")
-START_DATE = date(2026, 9, 1)
-END_DATE = date(2026, 12, 18)
+SCHEDULE_PATH = Path(__file__).resolve().parents[1] / "schedule.json"
+WEEKDAYS = ("mon", "tue", "wed", "thu", "fri", "sat", "sun")
 
 VOICE_DB = Path.home() / "Library/Group Containers/group.com.apple.VoiceMemos.shared/Recordings/CloudRecordings.db"
 CACHE = Path(tempfile.gettempdir()) / f"lecture-recording-organizer-{os.getuid()}" / "state.json"
 
-SCHEDULE = {
-    0: [("09:00", "10:30", "미주지역지리"), ("13:00", "15:00", "지도학및실습"), ("16:30", "18:00", "도시지리학특강")],
-    1: [("15:00", "16:30", "응용 지형학"), ("16:30", "18:00", "기후변화와 미래환경")],
-    2: [("10:30", "12:00", "미주지역지리"), ("13:00", "15:00", "지도학및실습"), ("15:00", "16:30", "도시지리학특강")],
-    3: [("15:00", "16:30", "응용 지형학"), ("16:30", "18:00", "기후변화와 미래환경")],
-}
+@dataclass(frozen=True)
+class Schedule:
+    start_date: date
+    end_date: date
+    timezone: ZoneInfo
+    min_duration_seconds: int
+    early_start: timedelta
+    excluded_dates: frozenset[date]
+    courses: dict[str, str]
+    slots: dict[int, list[tuple[time, time, str]]]
+    digest: str
 
 
 def emit(payload: dict, exit_code: int = 0) -> None:
@@ -88,81 +93,172 @@ def parse_duration(value: object) -> int:
 
 
 def parse_hhmm(value: str) -> time:
-    return datetime.strptime(value, "%H:%M").time()
+    if not isinstance(value, str) or not re.fullmatch(r"\d{2}:\d{2}", value):
+        raise ValueError("class times must use HH:MM")
+    return time.fromisoformat(value)
 
 
-def classify(started: datetime, duration_seconds: float | None = None) -> str | None:
-    candidates = []
-    for start, end, course in SCHEDULE.get(started.weekday(), []):
-        begins = datetime.combine(started.date(), parse_hhmm(start), SEOUL)
-        ends = datetime.combine(started.date(), parse_hhmm(end), SEOUL)
-        if begins - timedelta(minutes=15) <= started < ends:
-            candidates.append((begins, ends, course))
-    if len(candidates) == 1:
-        return candidates[0][2]
-    if not candidates or duration_seconds is None or duration_seconds <= 0:
-        return None
-    # Adjacent classes overlap only in the early-start allowance. Compare
-    # actual recording time inside each class; a tie needs human resolution.
-    finished = started + timedelta(seconds=duration_seconds)
-    overlaps = [(max(0, (min(finished, end) - max(started, begin)).total_seconds()), course)
-                for begin, end, course in candidates]
-    longest = max(overlap for overlap, _course in overlaps)
-    matches = [course for overlap, course in overlaps if overlap == longest and overlap > 0]
-    return matches[0] if len(matches) == 1 else None
+def parse_date(value: str) -> date:
+    if not isinstance(value, str) or not re.fullmatch(r"\d{4}-\d{2}-\d{2}", value):
+        raise ValueError("schedule dates must use YYYY-MM-DD")
+    return date.fromisoformat(value)
 
 
-def load_voice_rows(path: Path, today: date) -> tuple[list[dict], Counter[tuple[str, int]]]:
+def unique_keys(pairs: list[tuple[str, object]]) -> dict:
+    result = {}
+    for key, value in pairs:
+        if key in result:
+            raise ValueError("duplicate schedule key")
+        result[key] = value
+    return result
+
+
+def load_schedule(path: Path | None = None) -> Schedule:
+    path = SCHEDULE_PATH if path is None else path
+    try:
+        raw = path.read_bytes()
+        data = json.loads(raw, object_pairs_hook=unique_keys)
+        start, end = parse_date(data["start_date"]), parse_date(data["end_date"])
+        if start > end:
+            raise ValueError("start_date must be on or before end_date")
+        zone = ZoneInfo(data["timezone"])
+        minimum, early = data["min_duration_seconds"], data["early_start_minutes"]
+        if type(minimum) is not int or minimum < 0:
+            raise ValueError("min_duration_seconds must be a nonnegative integer")
+        if type(early) is not int or not 0 <= early < 24 * 60:
+            raise ValueError("early_start_minutes must be an integer between 0 and 1439")
+        dates = data.get("excluded_dates", [])
+        if not isinstance(dates, list):
+            raise ValueError("excluded_dates must be an array")
+        excluded = frozenset(parse_date(value) for value in dates)
+        if any(not start <= value <= end for value in excluded):
+            raise ValueError("excluded_dates must fall within the semester")
+        courses = data["courses"]
+        if not isinstance(courses, dict) or not courses:
+            raise ValueError("courses must map course names to folder names")
+        if any(not course.strip() or not isinstance(folder, str) or not folder.strip()
+               for course, folder in courses.items()):
+            raise ValueError("course and folder names must be nonempty strings")
+        if len({normalized_title(course) for course in courses}) != len(courses):
+            raise ValueError("course names must be unique after normalization")
+        schedule = data["schedule"]
+        if not isinstance(schedule, dict) or not schedule:
+            raise ValueError("schedule must map weekdays to class slots")
+        slots = {}
+        for day, classes in schedule.items():
+            if day not in WEEKDAYS or not isinstance(classes, list):
+                raise ValueError("schedule must map mon–sun to arrays of class slots")
+            day_slots = slots[WEEKDAYS.index(day)] = []
+            for slot in classes:
+                begins, ends = parse_hhmm(slot["start"]), parse_hhmm(slot["end"])
+                course = slot["course"]
+                if begins >= ends or course not in courses:
+                    raise ValueError("each class needs start < end and a configured course")
+                day_slots.append((begins, ends, course))
+        if not any(slots.values()):
+            raise ValueError("schedule must contain a class")
+        return Schedule(start, end, zone, minimum, timedelta(minutes=early), excluded,
+                        courses, slots, hashlib.sha256(raw).hexdigest())
+    except (OSError, ValueError, KeyError, TypeError, ZoneInfoNotFoundError) as error:
+        raise ValueError(f"{path.name}: {error}") from error
+
+
+def classify(started: datetime, duration_seconds: float, schedule: Schedule) -> tuple[str, str | None]:
+    started = started.astimezone(schedule.timezone)
+    day = started.date()
+    if day in schedule.excluded_dates:
+        return "no_overlap", None
+    start_seconds = started.timestamp()
+    finish_seconds = start_seconds + duration_seconds
+    overlaps = {}
+    for start, end, course in schedule.slots.get(day.weekday(), []):
+        begins = datetime.combine(day, start, schedule.timezone).timestamp()
+        ends = datetime.combine(day, end, schedule.timezone).timestamp()
+        if begins - schedule.early_start.total_seconds() <= start_seconds < ends:
+            overlap = min(finish_seconds, ends) - max(start_seconds, begins)
+            if overlap > 0:
+                overlaps[course] = max(overlap, overlaps.get(course, 0))
+    if not overlaps:
+        return "no_overlap", None
+    longest = max(overlaps.values())
+    matches = [course for course, overlap in overlaps.items() if overlap == longest]
+    return ("matched", matches[0]) if len(matches) == 1 else ("ambiguous", None)
+
+
+def load_voice_rows(path: Path, today: date, schedule: Schedule, folders: dict[str, list[int]]) -> tuple[list[dict], Counter[tuple[str, int]]]:
     with ro_connect(path) as db:
+        cols = {row["name"] for row in db.execute("PRAGMA table_info(ZCLOUDRECORDING)")}
+        eviction = ", ZEVICTIONDATE" if "ZEVICTIONDATE" in cols else ""
         rows = db.execute(
-            """
-            SELECT Z_PK, ZUNIQUEID, ZCUSTOMLABELFORSORTING, ZPATH, ZDATE, ZDURATION, ZFOLDER
+            f"""
+            SELECT Z_PK, ZUNIQUEID, ZCUSTOMLABELFORSORTING, ZPATH, ZDATE, ZDURATION, ZFOLDER{eviction}
             FROM ZCLOUDRECORDING
-            WHERE ZPATH IS NOT NULL
             ORDER BY ZDATE
             """
         ).fetchall()
-    return voice_candidates(rows, today)
+    return voice_candidates(rows, today, schedule, folders)
 
 
-def voice_candidates(rows: list, today: date) -> tuple[list[dict], Counter[tuple[str, int]]]:
+def voice_candidates(rows: list, today: date, schedule: Schedule, folders: dict[str, list[int]]) -> tuple[list[dict], Counter[tuple[str, int]]]:
     result = []
     ignored: Counter[tuple[str, int]] = Counter()
-    upper = min(today, END_DATE)
+    course_folders = {normalized_title(folder) for folder in schedule.courses.values()}
+    personal_ids = {pk for name, ids in folders.items() if name not in course_folders for pk in ids}
+    known_ids = {pk for ids in folders.values() for pk in ids}
+    upper = min(today, schedule.end_date)
     for row in rows:
+        # Recently Deleted rows can still have ZPATH but are absent from All Recordings.
+        if "ZEVICTIONDATE" in row.keys() and row["ZEVICTIONDATE"] is not None:
+            continue
         title = row["ZCUSTOMLABELFORSORTING"] or ""
-        seconds = rounded_seconds(row["ZDURATION"] or 0)
+        duration = float(row["ZDURATION"] or 0)
+        seconds = rounded_seconds(duration)
         key = (normalized_title(title), seconds)
-        if float(row["ZDURATION"] or 0) <= 600:
+        folder_pk = row["ZFOLDER"]
+        if folder_pk in personal_ids or duration <= schedule.min_duration_seconds:
             ignored[key] += 1
             continue
-        started = datetime.fromtimestamp(float(row["ZDATE"]) + APPLE_UNIX_OFFSET, timezone.utc).astimezone(SEOUL)
-        if not (START_DATE <= started.date() <= upper):
+        started = datetime.fromtimestamp(float(row["ZDATE"]) + APPLE_UNIX_OFFSET, timezone.utc).astimezone(schedule.timezone)
+        if not schedule.start_date <= started.date() <= upper:
             ignored[key] += 1
             continue
-        if not (time(9, 0) <= started.time().replace(tzinfo=None) < time(18, 0)):
+        classification, course = classify(started, duration, schedule)
+        if classification == "no_overlap":
             ignored[key] += 1
             continue
+        if folder_pk is not None and folder_pk not in known_ids:
+            hold = "source_folder_unverified"
+        elif not row["ZPATH"]:
+            hold = "recording_path_unverified"
+        elif classification == "ambiguous":
+            hold = "timetable_ambiguous"
+        else:
+            hold = None
         result.append(
             {
                 "z_pk": int(row["Z_PK"]),
-                "folder_pk": row["ZFOLDER"],
+                "folder_pk": folder_pk,
                 "unique_id": row["ZUNIQUEID"],
                 "current_title": title,
                 "started": started,
                 "seconds": seconds,
-                "course": classify(started, float(row["ZDURATION"] or 0)),
+                "course": course,
+                "hold": hold,
             }
         )
     return result, ignored
 
 
-def load_folders(path: Path) -> dict[str, list[int]]:
+def folder_index(rows) -> dict[str, list[int]]:
     folders = defaultdict(list)
-    with ro_connect(path) as db:
-        for row in db.execute("SELECT Z_PK, ZENCRYPTEDNAME FROM ZFOLDER"):
-            folders[normalized_title(row["ZENCRYPTEDNAME"])].append(int(row["Z_PK"]))
+    for row in rows:
+        folders[normalized_title(row["ZENCRYPTEDNAME"])].append(int(row["Z_PK"]))
     return dict(folders)
+
+
+def load_folders(path: Path) -> dict[str, list[int]]:
+    with ro_connect(path) as db:
+        return folder_index(db.execute("SELECT Z_PK, ZENCRYPTEDNAME FROM ZFOLDER"))
 
 
 def load_visible(raw: str) -> tuple[int, list[dict]]:
@@ -244,14 +340,16 @@ def serialize_row(row: dict) -> dict:
     }
 
 
-def build_plan(voice_db: Path, today: date, visible_raw: str) -> dict:
+def build_plan(voice_db: Path, today: date, visible_raw: str, schedule: Schedule | None = None) -> dict:
+    schedule = schedule or load_schedule()
     if visible_raw == "-":
         visible_raw = sys.stdin.read()
     total_count, visible = load_visible(visible_raw)
     if total_count != len(visible):
         return {"status": "fatal", "reason": "incomplete_all_recordings_ax", "expected_rows": total_count, "received_rows": len(visible), "actions": []}
 
-    voice_rows, ignored_counts = load_voice_rows(voice_db, today)
+    folders = load_folders(voice_db)
+    voice_rows, ignored_counts = load_voice_rows(voice_db, today, schedule, folders)
     voice_by_key: dict[tuple[str, int], list[dict]] = defaultdict(list)
     for row in voice_rows:
         voice_by_key[(normalized_title(row["current_title"]), row["seconds"])].append(row)
@@ -283,8 +381,8 @@ def build_plan(voice_db: Path, today: date, visible_raw: str) -> dict:
 
     timetable_rows = []
     for row in verified:
-        if row["course"] is None:
-            reports.append({"type": "timetable_mismatch", **serialize_row(row)})
+        if row["hold"]:
+            reports.append({"type": row["hold"], "z_pk": row["z_pk"]})
         else:
             timetable_rows.append(row)
 
@@ -295,15 +393,22 @@ def build_plan(voice_db: Path, today: date, visible_raw: str) -> dict:
         group.sort(key=lambda row: row["started"])
         assign_titles(group, preserve_single_part=group[0]["started"].date() < today)
 
-    folders = load_folders(voice_db)
     payload = json.loads(visible_raw)
     visible_folders = Counter(normalized_title(name) for name in payload["folders"])
     actions, completed = [], 0
     for row in sorted(timetable_rows, key=lambda item: item["started"]):
         course = row["course"]
-        ids = folders.get(course, [])
-        if len(ids) != 1 or visible_folders[course] != 1:
-            reports.append({"type": "folder_missing_or_duplicate", "course": course})
+        destination = schedule.courses[course]
+        folder_key = normalized_title(destination)
+        ids = folders.get(folder_key, [])
+        if len(ids) != 1 or visible_folders[folder_key] != 1:
+            reports.append({
+                "type": "folder_missing_or_duplicate",
+                "course": course,
+                "db_count": len(ids),
+                "ui_count": visible_folders[folder_key],
+                "z_pk": row["z_pk"],
+            })
             continue
         rename = normalized_title(row["current_title"]) != normalized_title(row["desired_title"])
         move = row["folder_pk"] != ids[0]
@@ -311,7 +416,8 @@ def build_plan(voice_db: Path, today: date, visible_raw: str) -> dict:
             actions.append({
                 **serialize_row(row),
                 "rename_to": row["desired_title"] if rename else None,
-                "move_to": course if move else None,
+                "move_to": destination if move else None,
+                "destination_folder": destination,
                 "desired_folder_pk": ids[0],
             })
         else:
@@ -337,9 +443,12 @@ def verify(voice_db: Path, raw: str) -> dict:
     expected = json.loads(sys.stdin.read() if raw == "-" else raw)
     failures = []
     with ro_connect(voice_db) as db:
+        cols = {row["name"] for row in db.execute("PRAGMA table_info(ZCLOUDRECORDING)")}
+        active = " AND ZEVICTIONDATE IS NULL" if "ZEVICTIONDATE" in cols else ""
         for item in expected:
             row = db.execute(
-                "SELECT ZCUSTOMLABELFORSORTING, ZFOLDER, ZDURATION, ZUNIQUEID FROM ZCLOUDRECORDING WHERE Z_PK=?",
+                "SELECT ZCUSTOMLABELFORSORTING, ZFOLDER, ZDURATION, ZUNIQUEID "
+                f"FROM ZCLOUDRECORDING WHERE Z_PK=? AND ZPATH IS NOT NULL{active}",
                 (item["z_pk"],),
             ).fetchone()
             if (row is None
@@ -362,7 +471,8 @@ IGNORED_CACHE_FIELDS = {
 }
 
 
-def fingerprint(voice_db: Path, today: date) -> str:
+def fingerprint(voice_db: Path, today: date, schedule: Schedule | None = None) -> str:
+    schedule = schedule or load_schedule()
     with ro_connect(voice_db) as db:
         db.execute("BEGIN")
         state = {
@@ -370,18 +480,18 @@ def fingerprint(voice_db: Path, today: date) -> str:
                     for row in db.execute(f"SELECT * FROM {table} ORDER BY Z_PK")]
             for table in ("ZCLOUDRECORDING", "ZFOLDER")
         }
-    eligible, _ = voice_candidates(state["ZCLOUDRECORDING"], today)
+    eligible, _ = voice_candidates(state["ZCLOUDRECORDING"], today, schedule, folder_index(state["ZFOLDER"]))
     state["eligible_ids"] = [row["z_pk"] for row in eligible]
     state["database"] = str(voice_db.resolve())
-    state["policy"] = [START_DATE.isoformat(), END_DATE.isoformat(), SCHEDULE]
+    state["policy"] = schedule.digest
     state["code"] = {name: hashlib.sha256(Path(__file__).with_name(name).read_bytes()).hexdigest()
                      for name in ("plan.py", "collect.mjs", "apply.mjs")}
     encoded = json.dumps(state, ensure_ascii=False, default=lambda value: value.hex()).encode()
     return hashlib.sha256(encoded).hexdigest()
 
 
-def check_cache(voice_db: Path, today: date, cache: Path) -> dict:
-    current = fingerprint(voice_db, today)
+def check_cache(voice_db: Path, today: date, cache: Path, schedule: Schedule | None = None) -> dict:
+    current = fingerprint(voice_db, today, schedule)
     # The caller passes this token with the collected UI inventory. It proves
     # the logical DB state stayed unchanged across the entire UI collection.
     needs_ui = {"status": "needs_ui", "snapshot_fingerprint": current}
@@ -412,10 +522,10 @@ def save_snapshot(cache: Path, value: str) -> None:
     write_json(cache, {"fingerprint": value})
 
 
-def verify_plan(voice_db: Path, today: date, payload: dict, before: bool = False) -> dict:
+def verify_plan(voice_db: Path, today: date, payload: dict, before: bool = False, schedule: Schedule | None = None) -> dict:
     if payload["status"] != "ok":
         return {"status": "failed", "reason": "invalid_plan"}
-    if before and payload["snapshot_fingerprint"] != fingerprint(voice_db, today):
+    if before and payload["snapshot_fingerprint"] != fingerprint(voice_db, today, schedule):
         return {"status": "failed", "reason": "database_changed_before_apply"}
     expected = [{"z_pk": action["z_pk"], "unique_id": action["unique_id"],
                  "title": action["current_title"] if before else action["desired_title"],
@@ -425,12 +535,13 @@ def verify_plan(voice_db: Path, today: date, payload: dict, before: bool = False
     return verify(voice_db, json.dumps(expected))
 
 
-def plan_inventory(voice_db: Path, today: date, raw: str, cache: Path, expected: str) -> dict:
-    before = fingerprint(voice_db, today)
+def plan_inventory(voice_db: Path, today: date, raw: str, cache: Path, expected: str, schedule: Schedule | None = None) -> dict:
+    schedule = schedule or load_schedule()
+    before = fingerprint(voice_db, today, schedule)
     if before != expected:
         return {"status": "fatal", "reason": "database_changed_during_collection", "actions": []}
-    result = build_plan(voice_db, today, raw)
-    if fingerprint(voice_db, today) != before:
+    result = build_plan(voice_db, today, raw, schedule)
+    if fingerprint(voice_db, today, schedule) != before:
         return {"status": "fatal", "reason": "database_changed_during_verification", "actions": []}
     if result["status"] == "ok" and not result["actions"] and not result["reports"]:
         try:
@@ -443,14 +554,15 @@ def plan_inventory(voice_db: Path, today: date, raw: str, cache: Path, expected:
     return result
 
 
-def remember(voice_db: Path, today: date, raw: str, cache: Path) -> dict:
+def remember(voice_db: Path, today: date, raw: str, cache: Path, schedule: Schedule | None = None) -> dict:
+    schedule = schedule or load_schedule()
     if raw == "-":
         raw = sys.stdin.read()
-    before = fingerprint(voice_db, today)
-    result = build_plan(voice_db, today, raw)
+    before = fingerprint(voice_db, today, schedule)
+    result = build_plan(voice_db, today, raw, schedule)
     if result["status"] != "ok" or result["actions"] or result["reports"]:
         return {"status": "not_saved", "reason": "not_fully_verified_complete"}
-    if fingerprint(voice_db, today) != before:
+    if fingerprint(voice_db, today, schedule) != before:
         return {"status": "not_saved", "reason": "database_changed_during_verification"}
     save_snapshot(cache, before)
     return {"status": "ok", "verified_candidates": result["verified_candidates"]}
@@ -470,32 +582,35 @@ def main() -> None:
     mode.add_argument("--remember-json", help="Fresh complete UI inventory after all work; save only if no actions/reports remain")
     parser.add_argument("--voice-db", type=Path, default=VOICE_DB)
     parser.add_argument("--cache", type=Path, default=CACHE)
-    parser.add_argument("--today", type=date.fromisoformat, default=datetime.now(SEOUL).date())
+    parser.add_argument("--schedule", type=Path, help="Schedule JSON, defaults to schedule.json in the skill directory")
+    parser.add_argument("--today", type=date.fromisoformat)
     args = parser.parse_args()
     if args.inventory_file is not None and not args.expected_fingerprint:
         parser.error("--inventory-file requires --expected-fingerprint from --check")
     if args.plan_file is not None and args.inventory_file is None:
         parser.error("--plan-file requires --inventory-file")
     try:
+        schedule = load_schedule(args.schedule)
+        today = args.today or datetime.now(schedule.timezone).date()
         if args.check:
-            result = check_cache(args.voice_db, args.today, args.cache)
+            result = check_cache(args.voice_db, today, args.cache, schedule)
         elif args.inventory_file is not None:
-            result = plan_inventory(args.voice_db, args.today, args.inventory_file.read_text(),
-                                    args.cache, args.expected_fingerprint)
+            result = plan_inventory(args.voice_db, today, args.inventory_file.read_text(),
+                                    args.cache, args.expected_fingerprint, schedule)
             if args.plan_file is not None:
                 write_json(args.plan_file, {**result, "snapshot_fingerprint": args.expected_fingerprint})
                 result = {key: value for key, value in result.items() if key != "actions"}
                 result["plan_file"] = str(args.plan_file.resolve())
         elif args.validate_plan_file is not None or args.verify_plan_file is not None:
             path = args.validate_plan_file or args.verify_plan_file
-            result = verify_plan(args.voice_db, args.today, json.loads(path.read_text()),
-                                 before=args.validate_plan_file is not None)
+            result = verify_plan(args.voice_db, today, json.loads(path.read_text()),
+                                 before=args.validate_plan_file is not None, schedule=schedule)
         elif args.remember_json is not None:
-            result = remember(args.voice_db, args.today, args.remember_json, args.cache)
+            result = remember(args.voice_db, today, args.remember_json, args.cache, schedule)
         elif args.verify_json is not None:
             result = verify(args.voice_db, args.verify_json)
         else:
-            result = build_plan(args.voice_db, args.today, args.visible_json)
+            result = build_plan(args.voice_db, today, args.visible_json, schedule)
         emit(result, 0 if result["status"] in ("ok", "no_changes", "needs_ui") else 2)
     except (OSError, ValueError, KeyError, TypeError, sqlite3.Error, RuntimeError, json.JSONDecodeError) as error:
         emit({"status": "fatal", "reason": type(error).__name__, "detail": str(error), "actions": []}, 2)
