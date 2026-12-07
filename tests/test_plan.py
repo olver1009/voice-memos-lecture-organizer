@@ -369,6 +369,13 @@ class PlannerTests(unittest.TestCase):
         self.assertEqual([a["desired_title"] for a in actions],
                          ["9월 22일 예시 강의 1-2", "9월 22일 예시 강의 2-2"])
 
+    def test_earlier_recording_is_always_1_of_2_even_when_later_was_already_named(self):
+        first_pk = self.add("9월 22일 예시 강의 2-2", started="2037-09-22T15:13:00+09:00", duration=650, folder=4)
+        second_pk = self.add("9월 22일 예시 강의", started="2037-09-22T15:23:00+09:00", duration=2287, folder=4)
+        actions = self.run_plan()["actions"]
+        self.assertEqual([(a["z_pk"], a["rename_to"]) for a in actions],
+                         [(first_pk, "9월 22일 예시 강의 1-2"), (second_pk, "9월 22일 예시 강의 2-2")])
+
     def test_three_initial_fragments_receive_stable_three_part_titles(self):
         self.add("first")
         self.add("second", started="2037-09-22T15:20:00+09:00", duration=2000)

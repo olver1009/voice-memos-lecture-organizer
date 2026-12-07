@@ -284,47 +284,35 @@ def base_title(row: dict) -> str:
     return f"{started.month}월 {started.day}일 {row['course']}"
 
 
-def existing_title_slot(current: str, base: str, count: int) -> int | None:
-    # Normalize legacy date/part separators for slot matching; assignment writes canonical_title.
-    current_norm, base_norm = canonical_title(current), normalized_title(base)
-    current_norm, base_norm = current_norm.replace(" ", ""), base_norm.replace(" ", "")
-    if current_norm == base_norm:
-        return 1
-    match = re.fullmatch(re.escape(base_norm) + r"(\d+)-(\d+)", current_norm)
-    if not match:
-        return None
-    position, total = map(int, match.groups())
-    if count == 1 and 1 <= position <= total:
-        return 1  # Do not renumber an already named historical fragment.
-    return position if total == count and 1 <= position <= count else None
+def matches_part_title(current: str, base: str, position: int, total: int) -> bool:
+    current_norm = canonical_title(current).replace(" ", "")
+    base_norm = normalized_title(base).replace(" ", "")
+    return current_norm == f"{base_norm}{position}-{total}"
 
 
 def assign_titles(group: list[dict], preserve_single_part: bool = True) -> None:
     count = len(group)
-    if count == 1 and not preserve_single_part and re.search(r"\d+-\d+$", canonical_title(group[0]["current_title"])):
-        group[0]["desired_title"] = base_title(group[0])
-        return
-    used: set[int] = set()
-    for row in group:
+    if count == 1:
+        row = group[0]
         base = base_title(row)
-        slot = existing_title_slot(row["current_title"], base, count)
-        if slot is not None and slot not in used:
+        current_norm = canonical_title(row["current_title"]).replace(" ", "")
+        base_norm = normalized_title(base).replace(" ", "")
+        if current_norm == base_norm:
             row["desired_title"] = canonical_title(row["current_title"])
-            used.add(slot)
-        else:
-            row["desired_title"] = None
+            return
+        match = re.fullmatch(re.escape(base_norm) + r"(\d+)-(\d+)", current_norm)
+        if preserve_single_part and match and 1 <= int(match.group(1)) <= int(match.group(2)):
+            row["desired_title"] = canonical_title(row["current_title"])
+            return
+        row["desired_title"] = base
+        return
+    # Multi-part recordings must always follow chronological ZDATE order (1-n .. n-n).
     for chronological_index, row in enumerate(group, 1):
-        if row["desired_title"] is not None:
-            continue
         base = base_title(row)
-        if count == 1:
-            row["desired_title"] = base
-            continue
-        position = chronological_index
-        if position in used:
-            position = next(number for number in range(1, count + 1) if number not in used)
-        used.add(position)
-        row["desired_title"] = f"{base} {position}-{count}"
+        if matches_part_title(row["current_title"], base, chronological_index, count):
+            row["desired_title"] = canonical_title(row["current_title"])
+        else:
+            row["desired_title"] = f"{base} {chronological_index}-{count}"
 
 
 def serialize_row(row: dict) -> dict:
