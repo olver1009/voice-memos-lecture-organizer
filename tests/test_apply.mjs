@@ -23,6 +23,7 @@ class FakeApp {
       this.visible = this.visible.filter(r => r !== this.selected);
     }
     const lines = [`${b} 표준 윈도우 ID: SceneWindow`, `\t${b+1} container ID: Main Window`,
+      `\t\t${b+3} container ID: FoldersList, Secondary Actions: Cancel`,
       `\t\t${b+4} container ID: RecordingsList, Secondary Actions: Cancel, Scroll Up, Scroll Down`];
     for (const [n,r] of this.visible.entries()) lines.push(`\t\t\t${b+5+n} 버튼${this.selected === r ? ' (selected)' : ''} Description: ${r.oldLabel ?? r.title}, 화요일, Value: 1시간, 6분, 40초, Secondary Actions: Cancel, 이동`);
     lines.push(`\t${b+20} 버튼${this.folder === '모든 녹음 항목' ? ' (selected)' : ''} Description: 모든 녹음 항목, ${this.rows.length}개의 녹음 항목, Secondary Actions: Cancel`,

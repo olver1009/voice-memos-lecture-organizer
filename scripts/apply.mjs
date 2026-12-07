@@ -32,13 +32,21 @@ function assertTitle(ax, title) {
   }
   return field;
 }
+const isSheet = entry => /^(?:시트|sheet)(?:[ ,]|$)/i.test(entry.text);
+
+function descendants(entries, parent) {
+  const start = entries.indexOf(parent) + 1;
+  const end = entries.findIndex((e, index) => index >= start && e.depth <= parent.depth);
+  return entries.slice(start, end === -1 ? undefined : end);
+}
+
 function folderButton(ax, name, inSheet = false) {
   let entries = elements(ax);
   if (inSheet) {
+    const sheet = requireOne(entries.filter(isSheet), 'Folder picker sheet');
+    entries = descendants(entries, sheet);
     const list = requireOne(entries.filter(e => /ID: FoldersList(?:,|$)/.test(e.text)), 'Folder picker list');
-    entries = entries.slice(entries.indexOf(list) + 1);
-    const end = entries.findIndex(e => e.depth <= list.depth);
-    if (end !== -1) entries = entries.slice(0, end);
+    entries = descendants(entries, list);
   }
   return requireOne(entries.filter(e => {
     const m = e.text.match(/^(?:버튼|button)(?: \(selected\))? Description: (.*), (?:\d+개의 녹음 항목|녹음 항목 없음),/);
@@ -138,13 +146,13 @@ export async function applyActions(app, plan) {
         await app.performSecondaryAction(row.index, '이동');
         stage = 'open folder selection';
         const sheet = await observeState(app, stage,
-          state => state.includes('시트') && state.includes('ID: FoldersList') && state.includes('폴더 선택'),
+          state => elements(state).some(isSheet) && state.includes('폴더 선택'),
           state => Boolean(folderButton(state, action.move_to, true)));
         stage = 'save folder move';
         progress.move_attempted = true;
         await app.click(folderButton(sheet, action.move_to, true).index);
         ax = await observe('after folder move', state =>
-          !state.includes('ID: FoldersList') && Boolean(folderButton(state, action.destination_folder)));
+          !elements(state).some(isSheet) && Boolean(folderButton(state, action.destination_folder)));
       }
       if (action.rename_to || action.move_to) {
         await app.click(folderButton(ax, action.destination_folder).index);
